@@ -42,8 +42,11 @@ namespace GMap.NET.MapProviders.HFsystem
         /// <summary>housenumber: házszámok (17-es zoomtól)</summary>
         HouseNumbers = 1 << 11,
 
+        /// <summary>országok területének színezése (Natural Earth adatból, lásd CountryData)</summary>
+        CountryFill = 1 << 12,
+
         All = Water | Vegetation | Landuse | Buildings | Roads | Paths | Railways | Boundaries |
-              PlaceNames | StreetNames | WaterNames | HouseNumbers
+              PlaceNames | StreetNames | WaterNames | HouseNumbers | CountryFill
     }
 
     public static class HFsystemLayerInfo
@@ -55,6 +58,7 @@ namespace GMap.NET.MapProviders.HFsystem
         public static readonly IList<(HFsystemLayers Layer, string Title, string Group)> Items =
             new List<(HFsystemLayers, string, string)>
             {
+                (HFsystemLayers.CountryFill, "Országok színezése", "Területek"),
                 (HFsystemLayers.Water, "Vizek", "Területek"),
                 (HFsystemLayers.Vegetation, "Növényzet (erdő, rét, park)", "Területek"),
                 (HFsystemLayers.Landuse, "Területhasználat (lakó, ipari...)", "Területek"),

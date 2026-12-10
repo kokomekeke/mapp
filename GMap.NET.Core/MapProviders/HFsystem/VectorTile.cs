@@ -10,37 +10,92 @@ namespace GMap.NET.MapProviders.HFsystem
     /// </summary>
     public sealed class VectorTile
     {
-        public readonly List<VectorTileLayer> Layers = new List<VectorTileLayer>();
+        // A rétegeket lustán dolgozzuk fel: a Parse csak a rétegek nevét és helyét jegyzi meg,
+        // a tényleges dekódolás az első GetLayer hívásnál történik. Így a ki nem rajzolt rétegek
+        // (pl. poi, a 17-es zoom alatti házszámok, kikapcsolt rétegek) nem kerülnek időbe.
+        // A példány szálbiztos: több szál is rajzolhat ugyanabból a csempéből (túlnagyítás).
+        readonly byte[] _data;
+        readonly Dictionary<string, List<KeyValuePair<int, int>>> _layerRefs = new Dictionary<string, List<KeyValuePair<int, int>>>();
+        readonly Dictionary<string, VectorTileLayer> _parsed = new Dictionary<string, VectorTileLayer>();
+        readonly object _lock = new object();
+
+        VectorTile(byte[] data)
+        {
+            _data = data;
+        }
+
+        /// <summary>
+        ///     a csempe rétegeinek nevei (dekódolás nélkül)
+        /// </summary>
+        public IEnumerable<string> LayerNames
+        {
+            get { return _layerRefs.Keys; }
+        }
+
+        /// <summary>
+        ///     az összes réteg (mindet dekódolja; főleg teszteléshez)
+        /// </summary>
+        public List<VectorTileLayer> Layers
+        {
+            get
+            {
+                var ret = new List<VectorTileLayer>();
+                foreach (var name in _layerRefs.Keys)
+                {
+                    var l = GetLayer(name);
+                    if (l != null)
+                        ret.Add(l);
+                }
+
+                return ret;
+            }
+        }
 
         public VectorTileLayer GetLayer(string name)
         {
-            foreach (var l in Layers)
+            lock (_lock)
             {
-                if (l.Name == name)
-                    return l;
-            }
+                if (_parsed.TryGetValue(name, out var cached))
+                    return cached;
 
-            return null;
+                VectorTileLayer result = null;
+                if (_layerRefs.TryGetValue(name, out var refs))
+                {
+                    // azonos nevű rétegek összevonása
+                    foreach (var r in refs)
+                    {
+                        var layer = VectorTileLayer.Parse(_data, r.Key, r.Value);
+                        if (result == null)
+                            result = layer;
+                        else if (result.Extent == layer.Extent)
+                            result.Features.AddRange(layer.Features);
+                    }
+                }
+
+                _parsed[name] = result;
+                return result;
+            }
         }
 
         public static VectorTile Parse(byte[] data)
         {
-            var tile = new VectorTile();
-            var r = new PbfReader(data, 0, data.Length);
+            var tile = new VectorTile(data ?? new byte[0]);
+            var r = new PbfReader(tile._data, 0, tile._data.Length);
 
             while (r.Next(out int field, out int wire))
             {
                 if (field == 3 && wire == 2)
                 {
                     r.ReadLengthDelimited(out int start, out int len);
-                    var layer = VectorTileLayer.Parse(data, start, len);
+                    string name = VectorTileLayer.ReadName(tile._data, start, len);
 
-                    // azonos nevű rétegek összevonása (a GetLayer így mindent visszaad)
-                    var existing = tile.GetLayer(layer.Name);
-                    if (existing != null && existing.Extent == layer.Extent)
-                        existing.Features.AddRange(layer.Features);
-                    else
-                        tile.Layers.Add(layer);
+                    if (!tile._layerRefs.TryGetValue(name, out var list))
+                    {
+                        list = new List<KeyValuePair<int, int>>();
+                        tile._layerRefs[name] = list;
+                    }
+
+                    list.Add(new KeyValuePair<int, int>(start, len));
                 }
                 else
                 {
@@ -57,6 +112,22 @@ namespace GMap.NET.MapProviders.HFsystem
         public string Name = string.Empty;
         public int Extent = 4096;
         public readonly List<VectorTileFeature> Features = new List<VectorTileFeature>();
+
+        /// <summary>
+        ///     csak a réteg nevét olvassa ki (a features mezőket átugorja)
+        /// </summary>
+        internal static string ReadName(byte[] data, int offset, int length)
+        {
+            var r = new PbfReader(data, offset, length);
+            while (r.Next(out int field, out int wire))
+            {
+                if (field == 1 && wire == 2)
+                    return r.ReadString();
+                r.Skip(wire);
+            }
+
+            return string.Empty;
+        }
 
         internal static VectorTileLayer Parse(byte[] data, int offset, int length)
         {
@@ -156,6 +227,11 @@ namespace GMap.NET.MapProviders.HFsystem
         /// </summary>
         public readonly List<List<TilePoint>> Parts = new List<List<TilePoint>>();
 
+        /// <summary>
+        ///     a geometria befoglaló téglalapja csempe-koordinátákban (gyors láthatósági szűréshez)
+        /// </summary>
+        public int MinX = int.MaxValue, MinY = int.MaxValue, MaxX = int.MinValue, MaxY = int.MinValue;
+
         public string GetString(string key)
         {
             return Tags.TryGetValue(key, out var v) && v != null ? v.ToString() : null;
@@ -232,6 +308,11 @@ namespace GMap.NET.MapProviders.HFsystem
                         }
 
                         current.Add(new TilePoint(x, y));
+
+                        if (x < feature.MinX) feature.MinX = x;
+                        if (x > feature.MaxX) feature.MaxX = x;
+                        if (y < feature.MinY) feature.MinY = y;
+                        if (y > feature.MaxY) feature.MaxY = y;
                     }
                 }
                 else if (cmd == 7) // ClosePath

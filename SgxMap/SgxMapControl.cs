@@ -100,6 +100,12 @@ namespace SgxMap
         public SgxMapControl()
         {
             InitializeComponent();
+
+            // nagyobb memória-gyorsítótár a kirajzolt csempéknek (MB): visszagörgetéskor ne kelljen
+            // újra rajzolni (a vektoros csempék kirajzolása processzorigényes)
+            if (GMaps.Instance.MemoryCache.Capacity < 128)
+                GMaps.Instance.MemoryCache.Capacity = 128;
+
             CreateLayerMenu();
             LoadControls();
             MainMap.MouseDown += MainMap_MouseDown;
@@ -180,6 +186,24 @@ namespace SgxMap
                         it.Checked = false;
                 }
             }));
+
+            // országhatár vastagsága (az INI CountryBorderWidth értékéből indul)
+            menu_layers.Items.Add(new ToolStripSeparator());
+            var borderMenu = new ToolStripMenuItem("Országhatár vastagsága");
+            foreach (var (title, width) in new[] { ("Nincs", 0f), ("Vékony (1 px)", 1f), ("Normál (2 px)", 2f), ("Vastag (3 px)", 3f), ("Nagyon vastag (5 px)", 5f) })
+            {
+                var wi = new ToolStripMenuItem(title) { Tag = width, Checked = Math.Abs(provider.Style.CountryBorderWidth - width) < 0.01f };
+                wi.Click += (s, e) =>
+                {
+                    var clicked = (ToolStripMenuItem)s!;
+                    foreach (ToolStripMenuItem other in borderMenu.DropDownItems)
+                        other.Checked = other == clicked;
+                    HFsystemMapProvider.Instance.Style.CountryBorderWidth = (float)clicked.Tag!;
+                    HFsystemMapProvider.Instance.NotifyStyleChanged();
+                };
+                borderMenu.DropDownItems.Add(wi);
+            }
+            menu_layers.Items.Add(borderMenu);
 
             btn_layers = new System.Windows.Forms.Button
             {

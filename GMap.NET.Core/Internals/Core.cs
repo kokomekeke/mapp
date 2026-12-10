@@ -61,7 +61,9 @@ namespace GMap.NET.Internals
         public readonly Stack<LoadTask> TileLoadQueue = new Stack<LoadTask>();
 #endif
 
-        static readonly int GThreadPoolSize = 4;
+        // a csempék letöltése/kirajzolása ennyi szálon fut; a vektoros csempék kirajzolása
+        // processzorigényes, ezért a magok számához igazítjuk (legalább 4, legfeljebb 8)
+        static readonly int GThreadPoolSize = Math.Max(4, Math.Min(8, Environment.ProcessorCount));
 
         DateTime _lastTileLoadStart = DateTime.Now;
         DateTime _lastTileLoadEnd = DateTime.Now;

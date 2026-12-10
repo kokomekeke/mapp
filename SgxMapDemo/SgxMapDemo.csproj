@@ -32,6 +32,10 @@
     <None Update="HFsystemMap.ini">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <!-- országterületek az országok színezéséhez (Natural Earth 1:10m admin-0, public domain) -->
+    <None Update="HFsystemCountries.bin">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Update="Properties\Settings.settings">
       <Generator>PublicSettingsSingleFileGenerator</Generator>
       <LastGenOutput>Settings.Designer.cs</LastGenOutput>

@@ -88,18 +88,87 @@ namespace GMap.NET.MapProviders
         }
 
         /// <summary>
-        ///     a látható rétegek megváltoztak; a térképet újra kell rajzolni
+        ///     a látható rétegek vagy a megjelenés (Style) megváltozott; a térképet újra kell rajzolni
         /// </summary>
         public event EventHandler LayersChanged;
 
+        /// <summary>
+        ///     Megjelenés: országszínek, határvonalak vastagsága és színe. Futás közbeni módosítás után
+        ///     hívd meg a NotifyStyleChanged()-et.
+        /// </summary>
+        public HFsystemStyle Style { get; } = new HFsystemStyle();
+
+        public void NotifyStyleChanged()
+        {
+            LayersChanged?.Invoke(this, EventArgs.Empty);
+        }
+
         #endregion
 
-        #region .pbf memória-gyorsítótár
+        #region csempeadatok: memória- és lemezgyorsítótár, letöltés
 
+        // 1) feldolgozott csempék (rétegváltáskor és túlnagyításnál nem kell újra dekódolni)
+        const int ParsedCacheMaxTiles = 48;
+        readonly Dictionary<string, VectorTile> _parsedCache = new Dictionary<string, VectorTile>();
+        readonly LinkedList<string> _parsedOrder = new LinkedList<string>();
+
+        // 2) nyers .pbf bájtok a memóriában
         const int PbfCacheMaxTiles = 2000;
         readonly Dictionary<string, byte[]> _pbfCache = new Dictionary<string, byte[]>();
         readonly LinkedList<string> _pbfCacheOrder = new LinkedList<string>();
+
+        // 3) a szerveren nem létező (404) csempék: ebben a futásban nem kérjük le újra
+        readonly HashSet<string> _notFound = new HashSet<string>();
+
         readonly object _pbfCacheLock = new object();
+
+        /// <summary>
+        ///     A letöltött .pbf csempék mentése lemezre, így a következő indításkor nem kell újra
+        ///     letölteni őket (és szerver nélkül is látszanak a már bejárt területek). INI: PbfDiskCache=1/0
+        /// </summary>
+        public bool PbfDiskCache { get; set; } = true;
+
+        /// <summary>
+        ///     Ennyi nap után a lemezen tárolt csempét újra letölti. INI: PbfDiskCacheDays
+        /// </summary>
+        public int PbfDiskCacheDays { get; set; } = 30;
+
+        /// <summary>
+        ///     A lemezes gyorsítótár mappája. INI: PbfDiskCacheDir (üres = %LOCALAPPDATA%\SgxMap\HFsystemCache)
+        /// </summary>
+        public string PbfDiskCacheDir { get; set; } =
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SgxMap", "HFsystemCache");
+
+        VectorTile GetParsedTile(string url)
+        {
+            lock (_pbfCacheLock)
+            {
+                if (_parsedCache.TryGetValue(url, out var t))
+                    return t;
+            }
+
+            var tile = VectorTile.Parse(GetPbfCached(url));
+
+            lock (_pbfCacheLock)
+            {
+                if (!_parsedCache.ContainsKey(url))
+                {
+                    _parsedCache[url] = tile;
+                    _parsedOrder.AddLast(url);
+                    while (_parsedOrder.Count > ParsedCacheMaxTiles)
+                    {
+                        _parsedCache.Remove(_parsedOrder.First.Value);
+                        _parsedOrder.RemoveFirst();
+                    }
+                }
+                else
+                {
+                    tile = _parsedCache[url];
+                }
+            }
+
+            return tile;
+        }
 
         byte[] GetPbfCached(string url)
         {
@@ -107,9 +176,26 @@ namespace GMap.NET.MapProviders
             {
                 if (_pbfCache.TryGetValue(url, out var cached))
                     return cached;
+                if (_notFound.Contains(url))
+                    throw NotFoundException();
             }
 
-            byte[] data = GetTileDataUsingHttp(url);
+            byte[] data = ReadDiskCache(url);
+            if (data == null)
+            {
+                try
+                {
+                    data = DownloadPbf(url);
+                }
+                catch (WebException ex) when (ex.Message.Contains("(404)"))
+                {
+                    lock (_pbfCacheLock)
+                        _notFound.Add(url);
+                    throw;
+                }
+
+                WriteDiskCache(url, data);
+            }
 
             lock (_pbfCacheLock)
             {
@@ -129,7 +215,168 @@ namespace GMap.NET.MapProviders
         }
 
         /// <summary>
-        ///     a memóriában tartott .pbf csempék törlése (pl. ha a szerveren frissültek az adatok)
+        ///     A GMap a "(404) Not Found" szövegből ismeri fel a hiányzó csempét (és ekkor a szülőcsempét
+        ///     nagyítja), ezért pontosan ilyen üzenetű kivételt dobunk.
+        /// </summary>
+        static WebException NotFoundException()
+        {
+            return new WebException("The remote server returned an error: (404) Not Found.", WebExceptionStatus.ProtocolError);
+        }
+
+        #region HTTP (közös, tartós kapcsolatú kliens)
+
+        static System.Net.Http.HttpClient _http;
+        static readonly object _httpLock = new object();
+
+        System.Net.Http.HttpClient Http
+        {
+            get
+            {
+                lock (_httpLock)
+                {
+                    if (_http == null)
+                    {
+                        var handler = new System.Net.Http.HttpClientHandler
+                        {
+                            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+                            MaxConnectionsPerServer = 8
+                        };
+                        if (WebProxy != null)
+                        {
+                            handler.Proxy = WebProxy;
+                            handler.UseProxy = true;
+                        }
+
+                        if (Credential != null)
+                        {
+                            handler.Credentials = Credential;
+                            handler.PreAuthenticate = true;
+                        }
+
+                        _http = new System.Net.Http.HttpClient(handler)
+                        {
+                            Timeout = TimeSpan.FromMilliseconds(Math.Max(1000, TimeoutMs * 6))
+                        };
+                        _http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", UserAgent);
+                        if (!string.IsNullOrEmpty(RefererUrl))
+                            _http.DefaultRequestHeaders.TryAddWithoutValidation("Referer", RefererUrl);
+                        if (!string.IsNullOrEmpty(YoursClientName))
+                            _http.DefaultRequestHeaders.TryAddWithoutValidation("X-Yours-client", YoursClientName);
+                    }
+
+                    return _http;
+                }
+            }
+        }
+
+        byte[] DownloadPbf(string url)
+        {
+            System.Net.Http.HttpResponseMessage resp;
+            try
+            {
+                resp = Http.GetAsync(url).ConfigureAwait(false).GetAwaiter().GetResult();
+            }
+            catch (System.Net.Http.HttpRequestException ex)
+            {
+                throw new WebException(ex.Message, ex, WebExceptionStatus.ConnectFailure, null);
+            }
+            catch (System.Threading.Tasks.TaskCanceledException ex)
+            {
+                throw new WebException("Időtúllépés: " + url, ex, WebExceptionStatus.Timeout, null);
+            }
+
+            using (resp)
+            {
+                if (resp.StatusCode == HttpStatusCode.NotFound)
+                    throw NotFoundException();
+                if (!resp.IsSuccessStatusCode)
+                    throw new WebException("The remote server returned an error: (" + (int)resp.StatusCode + ") " +
+                                           resp.ReasonPhrase + ".", WebExceptionStatus.ProtocolError);
+
+                byte[] data = resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false).GetAwaiter().GetResult();
+
+                // gzip, ha a szerver Content-Encoding nélkül küldte tömörítve
+                if (data.Length > 2 && data[0] == 0x1F && data[1] == 0x8B)
+                {
+                    using (var gz = new System.IO.Compression.GZipStream(new MemoryStream(data),
+                        System.IO.Compression.CompressionMode.Decompress))
+                    using (var unzipped = new MemoryStream())
+                    {
+                        gz.CopyTo(unzipped);
+                        data = unzipped.ToArray();
+                    }
+                }
+
+                Debug.WriteLine("HFsystem pbf [" + data.Length + " B]: " + url);
+                return data;
+            }
+        }
+
+        #endregion
+
+        #region lemezes gyorsítótár
+
+        string DiskCachePath(string url)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+                return null;
+
+            string host = uri.Host + (uri.IsDefaultPort ? string.Empty : "_" + uri.Port);
+            string rel = uri.AbsolutePath.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
+            foreach (char c in Path.GetInvalidPathChars())
+                rel = rel.Replace(c, '_');
+            return Path.Combine(PbfDiskCacheDir, host, rel);
+        }
+
+        byte[] ReadDiskCache(string url)
+        {
+            if (!PbfDiskCache)
+                return null;
+
+            try
+            {
+                string path = DiskCachePath(url);
+                if (path == null || !File.Exists(path))
+                    return null;
+                if (PbfDiskCacheDays > 0 && DateTime.UtcNow - File.GetLastWriteTimeUtc(path) > TimeSpan.FromDays(PbfDiskCacheDays))
+                    return null;
+                return File.ReadAllBytes(path);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("HFsystem disk cache read: " + ex.Message);
+                return null;
+            }
+        }
+
+        void WriteDiskCache(string url, byte[] data)
+        {
+            if (!PbfDiskCache || data == null)
+                return;
+
+            try
+            {
+                string path = DiskCachePath(url);
+                if (path == null)
+                    return;
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                File.WriteAllBytes(tmp, data);
+                if (File.Exists(path))
+                    File.Delete(path);
+                File.Move(tmp, path);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("HFsystem disk cache write: " + ex.Message);
+            }
+        }
+
+        #endregion
+
+        /// <summary>
+        ///     a memóriában tartott csempék és a "nem létező csempe" lista törlése
+        ///     (pl. ha a szerveren frissültek az adatok); a lemezes gyorsítótárat nem törli
         /// </summary>
         public void ClearPbfCache()
         {
@@ -137,6 +384,9 @@ namespace GMap.NET.MapProviders
             {
                 _pbfCache.Clear();
                 _pbfCacheOrder.Clear();
+                _parsedCache.Clear();
+                _parsedOrder.Clear();
+                _notFound.Clear();
             }
         }
 
@@ -330,9 +580,10 @@ namespace GMap.NET.MapProviders
             long subY = pos.Y - (src.Y << overzoom);
 
             string url = MakeTileImageUrl(src, zoom - overzoom, string.Empty);
-            byte[] pbf = GetPbfCached(url);
+            var tile = GetParsedTile(url);
 
-            byte[] png = VectorTileRenderer.RenderToPng(pbf, zoom, overzoom, subX, subY, _visibleLayers);
+            byte[] png = VectorTileRenderer.RenderToPng(tile, zoom, overzoom, subX, subY, _visibleLayers, Style,
+                pos.X, pos.Y);
 
             // publiclyVisible: true kell, mert a GMaps a gyorsítótárazáshoz Data.GetBuffer()-t hív,
             // ami a sima new MemoryStream(byte[]) esetén UnauthorizedAccessException-t dob
@@ -408,6 +659,15 @@ namespace GMap.NET.MapProviders
                         continue;
 
                     var ls = line.Split(new char[] {'='},2);
+                    if (ls.Length > 1 && ls[0].Trim().StartsWith("CountryColor.", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // CountryColor.HU=#F4E3C1  (ISO kód kétjegyű vagy háromjegyű)
+                        string code = ls[0].Trim().Substring("CountryColor.".Length).Trim();
+                        if (code.Length > 0 && HFsystemStyle.TryParseColor(ls[1], out var cc))
+                            Style.CountryColors[code] = cc;
+                        continue;
+                    }
+
                     if (ls.Length > 1 && ls[0].Trim().StartsWith("Layer.", StringComparison.OrdinalIgnoreCase))
                     {
                         // Layer.StreetNames=0 / 1
@@ -459,6 +719,35 @@ namespace GMap.NET.MapProviders
                                 break;
                             case "StartZoom":
                                 StartZoom = ParseIniDouble(ls[1]);
+                                break;
+                            case "PbfDiskCache":
+                                PbfDiskCache = ls[1].Trim() == "1" || ls[1].Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
+                                break;
+                            case "PbfDiskCacheDays":
+                                if (int.TryParse(ls[1].Trim(), out int days) && days >= 0)
+                                    PbfDiskCacheDays = days;
+                                break;
+                            case "PbfDiskCacheDir":
+                                if (!string.IsNullOrEmpty(ls[1].Trim()))
+                                    PbfDiskCacheDir = Environment.ExpandEnvironmentVariables(ls[1].Trim());
+                                break;
+                            case "CountryFillMaxZoom":
+                                if (int.TryParse(ls[1].Trim(), out int cfz))
+                                    Style.CountryFillMaxZoom = cfz;
+                                break;
+                            case "CountryBorderWidth":
+                                var cbw = ParseIniDouble(ls[1]);
+                                if (cbw.HasValue && cbw.Value >= 0)
+                                    Style.CountryBorderWidth = (float)cbw.Value;
+                                break;
+                            case "RegionBorderWidth":
+                                var rbw = ParseIniDouble(ls[1]);
+                                if (rbw.HasValue && rbw.Value >= 0)
+                                    Style.RegionBorderWidth = (float)rbw.Value;
+                                break;
+                            case "BorderColor":
+                                if (HFsystemStyle.TryParseColor(ls[1], out var bc))
+                                    Style.BorderColor = bc;
                                 break;
                             case "MaxVectorZoom":
                                 if (int.TryParse(ls[1].Trim(), out int mvz) && mvz >= 0)

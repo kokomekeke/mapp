@@ -21,7 +21,6 @@ namespace GMap.NET.MapProviders.HFsystem
         static readonly Color WaterColor = Color.FromArgb(170, 211, 223);
         static readonly Color BuildingColor = Color.FromArgb(217, 208, 201);
         static readonly Color BuildingOutline = Color.FromArgb(196, 182, 171);
-        static readonly Color BoundaryColor = Color.FromArgb(160, 120, 170);
         static readonly Color LabelColor = Color.FromArgb(40, 40, 40);
 
         /// <summary>
@@ -36,7 +35,19 @@ namespace GMap.NET.MapProviders.HFsystem
         public static byte[] RenderToPng(byte[] pbf, int zoom, int overzoom = 0, long subX = 0, long subY = 0,
             HFsystemLayers layers = HFsystemLayers.All)
         {
-            var tile = pbf != null && pbf.Length > 0 ? VectorTile.Parse(pbf) : new VectorTile();
+            return RenderToPng(VectorTile.Parse(pbf), zoom, overzoom, subX, subY, layers, null, -1, -1);
+        }
+
+        /// <summary>
+        ///     Már feldolgozott csempéből PNG képet készít.
+        /// </summary>
+        /// <param name="style">megjelenés (országszínek, határvastagság); null = alapértelmezés</param>
+        /// <param name="tileX">a megjelenített csempe X indexe a 'zoom' szinten (országszínezéshez; -1 = nincs)</param>
+        /// <param name="tileY">a megjelenített csempe Y indexe a 'zoom' szinten</param>
+        public static byte[] RenderToPng(VectorTile tile, int zoom, int overzoom, long subX, long subY,
+            HFsystemLayers layers, HFsystemStyle style, long tileX, long tileY)
+        {
+            style = style ?? DefaultStyle;
 
             using (var bmp = new Bitmap(TileSize, TileSize, PixelFormat.Format32bppArgb))
             {
@@ -46,8 +57,12 @@ namespace GMap.NET.MapProviders.HFsystem
                     g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                     g.Clear(Background);
 
-                    var ctx = new RenderContext(g, zoom, overzoom, subX, subY);
+                    var ctx = new RenderContext(g, zoom, overzoom, subX, subY, style);
                     bool On(HFsystemLayers l) => (layers & l) != 0;
+
+                    // országok színezése (legalul, a többi terület rárajzolódik)
+                    if (On(HFsystemLayers.CountryFill) && tileX >= 0 && tileY >= 0 && zoom <= style.CountryFillMaxZoom)
+                        DrawCountryFills(ctx, zoom, tileX, tileY);
 
                     // területek (alulról felfelé)
                     if (On(HFsystemLayers.Vegetation))
@@ -64,7 +79,8 @@ namespace GMap.NET.MapProviders.HFsystem
                         DrawFills(ctx, tile.GetLayer("water"), f => WaterColor);
                         DrawWaterways(ctx, tile.GetLayer("waterway"));
                     }
-                    if (On(HFsystemLayers.Buildings))
+                    // (a GetLayer dekódol: csak akkor hívjuk, ha az adott zoomon ki is rajzoljuk)
+                    if (On(HFsystemLayers.Buildings) && zoom >= 13)
                         DrawBuildings(ctx, tile.GetLayer("building"));
 
                     // vonalak
@@ -77,11 +93,11 @@ namespace GMap.NET.MapProviders.HFsystem
                     // és ütközne egy már kirakottal, az kimarad
                     if (On(HFsystemLayers.PlaceNames))
                         DrawPlaceLabels(ctx, tile.GetLayer("place"));
-                    if (On(HFsystemLayers.StreetNames))
+                    if (On(HFsystemLayers.StreetNames) && zoom >= 12)
                         DrawStreetNames(ctx, tile.GetLayer("transportation_name"));
                     if (On(HFsystemLayers.WaterNames))
                         DrawWaterNames(ctx, tile.GetLayer("water_name"), tile.GetLayer("waterway"));
-                    if (On(HFsystemLayers.HouseNumbers))
+                    if (On(HFsystemLayers.HouseNumbers) && zoom >= 17)
                         DrawHouseNumbers(ctx, tile.GetLayer("housenumber"));
                 }
 
@@ -93,10 +109,35 @@ namespace GMap.NET.MapProviders.HFsystem
             }
         }
 
+        static readonly HFsystemStyle DefaultStyle = new HFsystemStyle();
+
+        static void DrawCountryFills(RenderContext ctx, int zoom, long tileX, long tileY)
+        {
+            var countries = CountryData.Countries;
+            if (countries == null)
+                return;
+
+            foreach (var c in countries)
+            {
+                var rings = CountryData.GetTileRings(c, zoom, tileX, tileY, TileSize);
+                if (rings.Count == 0)
+                    continue;
+
+                using (var path = new GraphicsPath(FillMode.Alternate))
+                using (var brush = new SolidBrush(ctx.Style.GetCountryColor(c)))
+                {
+                    foreach (var ring in rings)
+                        path.AddPolygon(ring);
+                    ctx.G.FillPath(brush, path);
+                }
+            }
+        }
+
         sealed class RenderContext
         {
             public readonly Graphics G;
             public readonly int Zoom;
+            public readonly HFsystemStyle Style;
 
             /// <summary>
             ///     a már kirakott feliratok befoglaló téglalapjai (ütközésvizsgálathoz)
@@ -118,13 +159,36 @@ namespace GMap.NET.MapProviders.HFsystem
             readonly double _offX;
             readonly double _offY;
 
-            public RenderContext(Graphics g, int zoom, int overzoom, long subX, long subY)
+            // a látható rész a forráscsempén belül (0..1 arányban), túlnagyításnál csak egy részlet
+            readonly double _visMin0, _visMin1, _visMax0, _visMax1;
+
+            public RenderContext(Graphics g, int zoom, int overzoom, long subX, long subY, HFsystemStyle style)
             {
                 G = g;
                 Zoom = zoom;
+                Style = style;
                 _factor = TileSize * (double)(1L << overzoom);
                 _offX = subX * (double)TileSize;
                 _offY = subY * (double)TileSize;
+
+                // a látható téglalap + 32 pixel ráhagyás (vastag vonalak, feliratok a széleken)
+                double margin = 32.0 / _factor;
+                double span = 1.0 / (1L << overzoom);
+                _visMin0 = subX * span - margin;
+                _visMax0 = (subX + 1) * span + margin;
+                _visMin1 = subY * span - margin;
+                _visMax1 = (subY + 1) * span + margin;
+            }
+
+            /// <summary>
+            ///     a feature belelóg-e a kirajzolt területbe (befoglaló téglalap alapján)
+            /// </summary>
+            public bool IsVisible(VectorTileFeature f, int extent)
+            {
+                if (f.MinX > f.MaxX)
+                    return false; // nincs geometria
+                return f.MaxX >= _visMin0 * extent && f.MinX <= _visMax0 * extent &&
+                       f.MaxY >= _visMin1 * extent && f.MinY <= _visMax1 * extent;
             }
 
             public PointF[] ToPixels(List<TilePoint> part, int extent)
@@ -211,36 +275,66 @@ namespace GMap.NET.MapProviders.HFsystem
             if (layer == null)
                 return;
 
-            foreach (var f in layer.Features)
+            // Kötegelt rajzolás: színenként egyetlen útvonal, egyetlen FillPath hívás.
+            // Winding kitöltés: az MVT szabvány szerint a külső gyűrű az óramutató járásával
+            // megegyező, a lyuk ellentétes irányú, így a lyukak üresek maradnak, az egymást átfedő
+            // azonos színű területek pedig nem "lyukasztják ki" egymást.
+            var paths = new Dictionary<int, GraphicsPath>();
+            var order = new List<int>();
+            try
             {
-                if (f.Type != VectorGeometryType.Polygon)
-                    continue;
-
-                var c = colorOf(f);
-                if (c == null)
-                    continue;
-
-                using (var path = BuildPolygonPath(ctx, f, layer.Extent))
-                using (var brush = new SolidBrush(c.Value))
+                foreach (var f in layer.Features)
                 {
-                    ctx.G.FillPath(brush, path);
+                    if (f.Type != VectorGeometryType.Polygon || !ctx.IsVisible(f, layer.Extent))
+                        continue;
+
+                    var c = colorOf(f);
+                    if (c == null)
+                        continue;
+
+                    int key = c.Value.ToArgb();
+                    if (!paths.TryGetValue(key, out var path))
+                    {
+                        path = new GraphicsPath(FillMode.Winding);
+                        paths[key] = path;
+                        order.Add(key);
+                    }
+
+                    AddPolygon(ctx, f, layer.Extent, path);
                 }
+
+                foreach (int key in order)
+                {
+                    using (var brush = new SolidBrush(Color.FromArgb(key)))
+                        ctx.G.FillPath(brush, paths[key]);
+                }
+            }
+            finally
+            {
+                foreach (var p in paths.Values)
+                    p.Dispose();
             }
         }
 
-        static GraphicsPath BuildPolygonPath(RenderContext ctx, VectorTileFeature f, int extent)
+        static void AddPolygon(RenderContext ctx, VectorTileFeature f, int extent, GraphicsPath path)
         {
-            // Alternate kitöltés: a lyukak (belső gyűrűk) üresen maradnak
-            var path = new GraphicsPath(FillMode.Alternate);
             foreach (var ring in f.Parts)
             {
                 if (ring.Count >= 3)
-                {
                     path.AddPolygon(ctx.ToPixels(ring, extent));
+            }
+        }
+
+        static void AddLines(RenderContext ctx, VectorTileFeature f, int extent, GraphicsPath path)
+        {
+            foreach (var part in f.Parts)
+            {
+                if (part.Count >= 2)
+                {
+                    path.StartFigure();
+                    path.AddLines(ctx.ToPixels(part, extent));
                 }
             }
-
-            return path;
         }
 
         static void DrawWaterways(RenderContext ctx, VectorTileLayer layer)
@@ -248,16 +342,21 @@ namespace GMap.NET.MapProviders.HFsystem
             if (layer == null)
                 return;
 
-            foreach (var f in layer.Features)
+            using (var riverPath = new GraphicsPath())
+            using (var streamPath = new GraphicsPath())
+            using (var river = new Pen(WaterColor, 2.2f * ctx.WidthScale) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            using (var stream = new Pen(WaterColor, 1.0f * ctx.WidthScale) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
             {
-                if (f.Type != VectorGeometryType.LineString)
-                    continue;
-
-                float w = (f.GetString("class") == "river" ? 2.2f : 1.0f) * ctx.WidthScale;
-                using (var pen = new Pen(WaterColor, w) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                foreach (var f in layer.Features)
                 {
-                    DrawLines(ctx, f, layer.Extent, pen);
+                    if (f.Type != VectorGeometryType.LineString || !ctx.IsVisible(f, layer.Extent))
+                        continue;
+
+                    AddLines(ctx, f, layer.Extent, f.GetString("class") == "river" ? riverPath : streamPath);
                 }
+
+                ctx.G.DrawPath(stream, streamPath);
+                ctx.G.DrawPath(river, riverPath);
             }
         }
 
@@ -266,21 +365,22 @@ namespace GMap.NET.MapProviders.HFsystem
             if (layer == null || ctx.Zoom < 13)
                 return;
 
+            // minden épület egy útvonalban: egy kitöltés (+ egy körvonal 15-ös zoomtól)
+            using (var path = new GraphicsPath(FillMode.Winding))
             using (var brush = new SolidBrush(BuildingColor))
             using (var pen = new Pen(BuildingOutline, 0.7f))
             {
                 foreach (var f in layer.Features)
                 {
-                    if (f.Type != VectorGeometryType.Polygon)
+                    if (f.Type != VectorGeometryType.Polygon || !ctx.IsVisible(f, layer.Extent))
                         continue;
 
-                    using (var path = BuildPolygonPath(ctx, f, layer.Extent))
-                    {
-                        ctx.G.FillPath(brush, path);
-                        if (ctx.Zoom >= 15)
-                            ctx.G.DrawPath(pen, path);
-                    }
+                    AddPolygon(ctx, f, layer.Extent, path);
                 }
+
+                ctx.G.FillPath(brush, path);
+                if (ctx.Zoom >= 15)
+                    ctx.G.DrawPath(pen, path);
             }
         }
 
@@ -291,67 +391,93 @@ namespace GMap.NET.MapProviders.HFsystem
 
             var roads = new List<KeyValuePair<int, VectorTileFeature>>();
 
-            foreach (var f in layer.Features)
+            // Kötegelt rajzolás: stílusonként (osztály + menet + alagút) egyetlen útvonal és toll
+            var paths = new Dictionary<string, GraphicsPath>();
+            var pens = new Dictionary<string, Pen>();
+            var order = new List<string>();
+            try
             {
-                if (f.Type != VectorGeometryType.LineString)
-                    continue;
-
-                string cls = f.GetString("class");
-                switch (cls)
+                using (var railPath = new GraphicsPath())
+                using (var pathPath = new GraphicsPath())
+                using (var railPen = new Pen(Color.FromArgb(140, 140, 140), 1.2f * ctx.WidthScale) { DashStyle = DashStyle.Dash })
+                using (var pathPen = new Pen(Color.FromArgb(170, 120, 80), 0.8f * ctx.WidthScale) { DashStyle = DashStyle.Dot })
                 {
-                    case "rail":
-                    case "transit":
-                        if (!railOn)
-                            break;
-                        using (var pen = new Pen(Color.FromArgb(140, 140, 140), 1.2f * ctx.WidthScale) { DashStyle = DashStyle.Dash })
-                        {
-                            DrawLines(ctx, f, layer.Extent, pen);
-                        }
-                        break;
-                    case "track":
-                    case "path":
-                        if (!pathsOn)
-                            break;
-                        using (var pen = new Pen(Color.FromArgb(170, 120, 80), 0.8f * ctx.WidthScale) { DashStyle = DashStyle.Dot })
-                        {
-                            DrawLines(ctx, f, layer.Extent, pen);
-                        }
-                        break;
-                    default:
-                        if (roadsOn && TryGetRoadStyle(cls, out _, out _, out float wid))
-                        {
-                            // kisebb utak előbb, a fontosabbak felülre kerülnek
-                            roads.Add(new KeyValuePair<int, VectorTileFeature>((int)(wid * 10), f));
-                        }
-                        break;
-                }
-            }
-
-            roads.Sort((a, b) => a.Key.CompareTo(b.Key));
-
-            // először az összes szegély, aztán a kitöltés, így a kereszteződések szépen összeolvadnak
-            for (int pass = 0; pass < 2; pass++)
-            {
-                foreach (var kv in roads)
-                {
-                    var f = kv.Value;
-                    TryGetRoadStyle(f.GetString("class"), out Color fill, out Color casing, out float w);
-                    bool tunnel = f.GetString("brunnel") == "tunnel";
-
-                    float width = w * ctx.WidthScale;
-                    Color color = pass == 0 ? casing : fill;
-                    if (pass == 0)
-                        width += Math.Max(1.0f, width * 0.35f);
-                    if (tunnel)
-                        color = Color.FromArgb(120, color);
-
-                    using (var pen = new Pen(color, width) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                    foreach (var f in layer.Features)
                     {
-                        if (tunnel && pass == 0)
-                            pen.DashStyle = DashStyle.Dash;
-                        DrawLines(ctx, f, layer.Extent, pen);
+                        if (f.Type != VectorGeometryType.LineString || !ctx.IsVisible(f, layer.Extent))
+                            continue;
+
+                        string cls = f.GetString("class");
+                        switch (cls)
+                        {
+                            case "rail":
+                            case "transit":
+                                if (railOn)
+                                    AddLines(ctx, f, layer.Extent, railPath);
+                                break;
+                            case "track":
+                            case "path":
+                                if (pathsOn)
+                                    AddLines(ctx, f, layer.Extent, pathPath);
+                                break;
+                            default:
+                                if (roadsOn && TryGetRoadStyle(cls, out _, out _, out float wid))
+                                {
+                                    // kisebb utak előbb, a fontosabbak felülre kerülnek
+                                    roads.Add(new KeyValuePair<int, VectorTileFeature>((int)(wid * 10), f));
+                                }
+                                break;
+                        }
+                    }
+
+                    ctx.G.DrawPath(pathPen, pathPath);
+                    ctx.G.DrawPath(railPen, railPath);
+                }
+
+                roads.Sort((a, b) => a.Key.CompareTo(b.Key));
+
+                // először az összes szegély, aztán a kitöltés, így a kereszteződések szépen összeolvadnak
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    foreach (var kv in roads)
+                    {
+                        var f = kv.Value;
+                        string cls = f.GetString("class");
+                        bool tunnel = f.GetString("brunnel") == "tunnel";
+                        string key = cls + "|" + pass + "|" + tunnel;
+
+                        if (!pens.TryGetValue(key, out var pen))
+                        {
+                            TryGetRoadStyle(cls, out Color fill, out Color casing, out float w);
+                            float width = w * ctx.WidthScale;
+                            Color color = pass == 0 ? casing : fill;
+                            if (pass == 0)
+                                width += Math.Max(1.0f, width * 0.35f);
+                            if (tunnel)
+                                color = Color.FromArgb(120, color);
+
+                            pen = new Pen(color, width) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+                            if (tunnel && pass == 0)
+                                pen.DashStyle = DashStyle.Dash;
+                            pens[key] = pen;
+                            paths[key] = new GraphicsPath();
+                            order.Add(key);
+                        }
+
+                        AddLines(ctx, f, layer.Extent, paths[key]);
                     }
                 }
+
+                // a kulcsok sorrendje: előbb a szegélyek (szélesség szerint), aztán a kitöltések
+                foreach (var key in order)
+                    ctx.G.DrawPath(pens[key], paths[key]);
+            }
+            finally
+            {
+                foreach (var p in pens.Values)
+                    p.Dispose();
+                foreach (var p in paths.Values)
+                    p.Dispose();
             }
         }
 
@@ -360,20 +486,36 @@ namespace GMap.NET.MapProviders.HFsystem
             if (layer == null)
                 return;
 
-            foreach (var f in layer.Features)
+            // a vastagság az INI-ből (CountryBorderWidth / RegionBorderWidth) jön, nagy zoomon kissé nő
+            float zoomScale = Math.Max(1.0f, ctx.WidthScale * 0.6f);
+            var style = ctx.Style;
+
+            float countryWidth = Math.Max(0.1f, style.CountryBorderWidth * zoomScale);
+
+            using (var countryPath = new GraphicsPath())
+            using (var regionPath = new GraphicsPath())
+            // az országhatár alá széles, félig átlátszó sáv kerül, hogy színezett háttéren is jól látsszon
+            using (var countryBand = new Pen(Color.FromArgb(80, style.BorderColor), countryWidth * 2.5f) { LineJoin = LineJoin.Round })
+            using (var country = new Pen(style.BorderColor, countryWidth) { DashStyle = DashStyle.DashDot })
+            using (var region = new Pen(style.BorderColor, Math.Max(0.1f, style.RegionBorderWidth * zoomScale)) { DashStyle = DashStyle.Dash })
             {
-                if (f.Type != VectorGeometryType.LineString || f.GetLong("maritime") == 1)
-                    continue;
-
-                long level = f.GetLong("admin_level", 10);
-                if (level > 4)
-                    continue;
-
-                float w = (level <= 2 ? 2.0f : 1.0f) * Math.Max(1.0f, ctx.WidthScale * 0.6f);
-                using (var pen = new Pen(BoundaryColor, w) { DashStyle = level <= 2 ? DashStyle.DashDot : DashStyle.Dash })
+                foreach (var f in layer.Features)
                 {
-                    DrawLines(ctx, f, layer.Extent, pen);
+                    if (f.Type != VectorGeometryType.LineString || f.GetLong("maritime") == 1 || !ctx.IsVisible(f, layer.Extent))
+                        continue;
+
+                    long level = f.GetLong("admin_level", 10);
+                    if (level > 4)
+                        continue;
+                    if (level <= 2 ? style.CountryBorderWidth <= 0 : style.RegionBorderWidth <= 0)
+                        continue; // 0 vastagság = ne rajzolja
+
+                    AddLines(ctx, f, layer.Extent, level <= 2 ? countryPath : regionPath);
                 }
+
+                ctx.G.DrawPath(region, regionPath);
+                ctx.G.DrawPath(countryBand, countryPath);
+                ctx.G.DrawPath(country, countryPath);
             }
         }
 
@@ -389,7 +531,7 @@ namespace GMap.NET.MapProviders.HFsystem
             {
                 foreach (var f in layer.Features)
                 {
-                    if (f.Type != VectorGeometryType.Point || f.Parts.Count == 0 || f.Parts[0].Count == 0)
+                    if (f.Type != VectorGeometryType.Point || f.Parts.Count == 0 || f.Parts[0].Count == 0 || !ctx.IsVisible(f, layer.Extent))
                         continue;
 
                     float size;
@@ -477,6 +619,11 @@ namespace GMap.NET.MapProviders.HFsystem
             if (bestLen < 8)
                 return false;
 
+            // gyors előszűrés: ha a felirat becsült szélessége (betűnként ~0,5 em) sem fér el,
+            // ne készítsük el a drága szöveg-útvonalat
+            if (text.Length * size * 0.5f > bestLen * 1.1)
+                return false;
+
             using (var path = new GraphicsPath())
             using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             {
@@ -524,7 +671,7 @@ namespace GMap.NET.MapProviders.HFsystem
 
                 foreach (var f in features)
                 {
-                    if (f.Type != VectorGeometryType.LineString)
+                    if (f.Type != VectorGeometryType.LineString || !ctx.IsVisible(f, layer.Extent))
                         continue;
 
                     string cls = f.GetString("class");
@@ -606,7 +753,7 @@ namespace GMap.NET.MapProviders.HFsystem
                 {
                     foreach (var f in waterway.Features)
                     {
-                        if (f.Type != VectorGeometryType.LineString)
+                        if (f.Type != VectorGeometryType.LineString || !ctx.IsVisible(f, waterway.Extent))
                             continue;
                         if (ctx.Zoom < 14 && f.GetString("class") != "river")
                             continue;
@@ -633,7 +780,7 @@ namespace GMap.NET.MapProviders.HFsystem
             {
                 foreach (var f in layer.Features)
                 {
-                    if (f.Type != VectorGeometryType.Point || f.Parts.Count == 0 || f.Parts[0].Count == 0)
+                    if (f.Type != VectorGeometryType.Point || f.Parts.Count == 0 || f.Parts[0].Count == 0 || !ctx.IsVisible(f, layer.Extent))
                         continue;
 
                     string hn = f.GetString("housenumber");
@@ -650,17 +797,6 @@ namespace GMap.NET.MapProviders.HFsystem
                         continue;
 
                     ctx.G.DrawString(hn, font, brush, p, format);
-                }
-            }
-        }
-
-        static void DrawLines(RenderContext ctx, VectorTileFeature f, int extent, Pen pen)
-        {
-            foreach (var part in f.Parts)
-            {
-                if (part.Count >= 2)
-                {
-                    ctx.G.DrawLines(pen, ctx.ToPixels(part, extent));
                 }
             }
         }

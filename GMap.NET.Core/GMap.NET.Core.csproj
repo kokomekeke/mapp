@@ -49,6 +49,7 @@ https://github.com/judero01col/GMap.NET/blob/master/README.md#release-notes
   <!-- System.Drawing: a .pbf vektoros csempék PNG-vé rajzolásához (HFsystem/VectorTileRenderer.cs) -->
   <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
     <Reference Include="System.Drawing" />
+    <Reference Include="System.Net.Http" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
